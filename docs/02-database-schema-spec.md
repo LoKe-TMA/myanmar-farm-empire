@@ -50,3 +50,17 @@ All 23 modules are defined in `apps/server/src/db/schema.ts` and materialized vi
 21. `financial_audit_logs`
 22. `risk_signals`
 23. `transactional_outbox`
+
+## Historical Migration `0001` Data-Safety & Recovery Procedure
+
+An earlier revision of `0001_boring_jack_power.sql` (commit `3fda9ee`) added `farm_tiles.plot_id` and `farm_tiles.building_id` and dropped `farm_tiles.occupant_id` without backfilling occupied rows first.
+
+- **Recoverable legacy state (`occupant_id` still present)**: Migration `0003_legacy_0001_compatibility.sql` validates all legacy `occupant_id` references (type, ownership, region, and uniqueness), backfills `plot_id`/`building_id`, and drops `occupant_id` only after validation and backfill succeed.
+- **Unrecoverable historical state (`occupant_id` already dropped with missing `plot_id`/`building_id` on occupied tiles)**: Migration `0003` **cannot** reconstruct UUIDs that were already discarded by historical `0001`. It detects any `PLOT`, `BUILDING`, or `DECORATION` tile with a missing `plot_id`/`building_id` and aborts atomically without fabricating IDs or recording `0003` as applied.
+
+### Required Recovery Procedure for Affected Databases
+
+If `0003_legacy_0001_compatibility.sql` aborts with the unrecoverable occupied-tiles error:
+
+1. **Preferred — Restore from pre-migration backup**: Restore the database from the snapshot taken prior to running historical `0001`, then run the current migration chain (`pnpm db:migrate`), which applies corrected `0001 -> 0002 -> 0003` safely.
+2. **Alternative — Explicitly reviewed manual data-recovery mapping**: If no pre-migration backup exists, audit the affected `farm_tiles` rows alongside `farm_plots` and `farm_buildings` (matching `player_id`, `player_region_id`, and `farm_buildings.anchor_x`/`anchor_y` where applicable), produce an operator-reviewed SQL backfill script that populates the exact verified `plot_id` and `building_id` values, apply it in a transaction, verify zero occupied rows remain with `NULL` references, and then re-run `pnpm db:migrate`.

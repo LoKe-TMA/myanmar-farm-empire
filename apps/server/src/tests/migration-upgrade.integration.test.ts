@@ -56,12 +56,16 @@ async function withTemporaryDatabase(
   }
 }
 
-async function applySqlFile(client: Client, fullPath: string): Promise<void> {
+function splitSqlStatements(fullPath: string): string[] {
   const sqlText = fs.readFileSync(fullPath, 'utf8');
-  const statements = sqlText
+  return sqlText
     .split('--> statement-breakpoint')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
+}
+
+async function applySqlFile(client: Client, fullPath: string): Promise<void> {
+  const statements = splitSqlStatements(fullPath);
 
   await client.query('BEGIN');
   try {
@@ -73,6 +77,30 @@ async function applySqlFile(client: Client, fullPath: string): Promise<void> {
     await client.query('ROLLBACK');
     throw err;
   }
+}
+
+/**
+ * Executes a SQL file statement-by-statement in autocommit mode (matching non-transactional
+ * SQL execution where earlier DDL such as DROP COLUMN commits even if a later CHECK fails).
+ * Returns the list of statement failures encountered.
+ */
+async function applySqlFileStatementByStatement(
+  client: Client,
+  fullPath: string,
+): Promise<Array<{ statement: string; error: string }>> {
+  const statements = splitSqlStatements(fullPath);
+  const failures: Array<{ statement: string; error: string }> = [];
+  for (const stmt of statements) {
+    try {
+      await client.query(stmt);
+    } catch (err) {
+      failures.push({
+        statement: stmt,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return failures;
 }
 
 async function seedDrizzleMigrationsTable(
@@ -95,8 +123,8 @@ async function seedDrizzleMigrationsTable(
   }
 }
 
-describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () => {
-  it('Fresh path: upgrades populated 0000 DB through corrected 0001 -> 0002 -> 0003 via Drizzle and stays idempotent', async () => {
+describe('Migration History Compatibility & Data Safety (0000 -> 0001 -> 0002 -> 0003)', () => {
+  it('Test A — Fresh corrected migration: populated 0000 -> corrected 0001 -> 0002 -> 0003 preserves all tiles and outbox rows', async () => {
     await withTemporaryDatabase(async (client, dbUrl) => {
       await applySqlFile(client, path.join(DRIZZLE_DIR, '0000_open_rogue.sql'));
       await seedDrizzleMigrationsTable(client, [JOURNAL_WHEN.m0000]);
@@ -203,22 +231,15 @@ describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () =>
     });
   });
 
-  it('Existing deployed path (historical 3fda9ee 0001 -> 0002 -> 0003): Drizzle executes 0003 without skipping and preserves all records', async () => {
+  it('Test B — Historical 0001 with pre-existing data: 0003 explicitly aborts on discarded occupant references without data loss or recording 0003', async () => {
     await withTemporaryDatabase(async (client, dbUrl) => {
-      // Apply 0000, exact historical original 0001 from commit 3fda9ee, and 0002
+      // 1. Create 0000 schema
       await applySqlFile(client, path.join(DRIZZLE_DIR, '0000_open_rogue.sql'));
-      await applySqlFile(client, path.join(FIXTURES_DIR, 'historical-0001-3fda9ee.sql'));
-      await applySqlFile(client, path.join(DRIZZLE_DIR, '0002_far_frightful_four.sql'));
-      await seedDrizzleMigrationsTable(client, [
-        JOURNAL_WHEN.m0000,
-        JOURNAL_WHEN.m0001,
-        JOURNAL_WHEN.m0002,
-      ]);
 
-      // Populate records on the existing deployed DB
+      // 2. Insert actual legacy occupied tiles using occupant_id BEFORE historical 0001 runs
       const playerId = (
         await client.query<{ id: string }>(
-          `INSERT INTO players (auth_provider, external_id, username) VALUES ('dev', 'hist_u', 'HistFarmer') RETURNING id`,
+          `INSERT INTO players (auth_provider, external_id, username) VALUES ('dev', 'hist_loss_u', 'HistLossFarmer') RETURNING id`,
         )
       ).rows[0]!.id;
       const regionId = (
@@ -233,30 +254,107 @@ describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () =>
           [playerId, regionId],
         )
       ).rows[0]!.id;
-      const buildingId = (
+      const houseId = (
         await client.query<{ id: string }>(
           `INSERT INTO farm_buildings (player_id, player_region_id, building_code, category, anchor_x, anchor_y)
-           VALUES ($1, $2, 'rice_barn', 'STORAGE', 1, 1) RETURNING id`,
+           VALUES ($1, $2, 'myanmar_wooden_house', 'HOUSE', 2, 2) RETURNING id`,
+          [playerId, regionId],
+        )
+      ).rows[0]!.id;
+      const pagodaId = (
+        await client.query<{ id: string }>(
+          `INSERT INTO farm_buildings (player_id, player_region_id, building_code, category, anchor_x, anchor_y)
+           VALUES ($1, $2, 'village_pagoda', 'DECORATION', 4, 4) RETURNING id`,
           [playerId, regionId],
         )
       ).rows[0]!.id;
 
       await client.query(
-        `INSERT INTO farm_tiles (player_region_id, player_id, x, y, occupancy_type, plot_id, building_id)
+        `INSERT INTO farm_tiles (player_region_id, player_id, x, y, occupancy_type, occupant_id)
          VALUES
-           ($1, $2, 0, 0, 'PLOT', $3, NULL),
-           ($1, $2, 1, 1, 'BUILDING', NULL, $4),
-           ($1, $2, 2, 2, 'EMPTY', NULL, NULL)`,
-        [regionId, playerId, plotId, buildingId],
+           ($1, $2, 0, 0, 'PLOT', $3),
+           ($1, $2, 2, 2, 'BUILDING', $4),
+           ($1, $2, 4, 4, 'DECORATION', $5),
+           ($1, $2, 6, 6, 'EMPTY', NULL)`,
+        [regionId, playerId, plotId, houseId, pagodaId],
       );
 
-      await client.query(
-        `INSERT INTO transactional_outbox (aggregate_type, aggregate_id, event_name, idempotency_key, payload_json)
-         VALUES ('player', $1, 'player.synced', 'hist_key_1', '{"ok":true}')`,
-        [playerId],
+      // 3. Execute exact historical 0001 fixture (statement-by-statement so DROP COLUMN occupant_id
+      //    discards the legacy references before the trailing CHECK constraint fails)
+      const histFailures = await applySqlFileStatementByStatement(
+        client,
+        path.join(FIXTURES_DIR, 'historical-0001-3fda9ee.sql'),
+      );
+      expect(histFailures.some((f) => f.statement.includes('farm_tiles_occupancy_referential_chk'))).toBe(true);
+
+      // Confirm historical 0001 dropped occupant_id without backfilling plot_id/building_id
+      const occupantCol = await client.query(
+        `SELECT 1 FROM information_schema.columns WHERE table_name = 'farm_tiles' AND column_name = 'occupant_id'`,
+      );
+      expect(occupantCol.rows).toHaveLength(0);
+
+      // 4. Execute 0002 and record 0000/0001/0002 in Drizzle journal
+      await applySqlFile(client, path.join(DRIZZLE_DIR, '0002_far_frightful_four.sql'));
+      await seedDrizzleMigrationsTable(client, [
+        JOURNAL_WHEN.m0000,
+        JOURNAL_WHEN.m0001,
+        JOURNAL_WHEN.m0002,
+      ]);
+
+      // 5. Execute 0003 through the actual Drizzle migrator: MUST fail explicitly
+      await expect(runMigrations(dbUrl)).rejects.toThrow(
+        /Migration 0003 aborted: 3 occupied farm_tiles row\(s\) are missing plot_id\/building_id while legacy column occupant_id no longer exists\. Historical migration 0001 may have discarded occupant references/,
       );
 
-      // Run Drizzle migrator: MUST apply 0003 despite 0000/0001/0002 already being recorded
+      // 6. Verify 0003 was NOT recorded as applied
+      const applied0003 = (
+        await client.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM "drizzle"."__drizzle_migrations" WHERE created_at = $1`,
+          [JOURNAL_WHEN.m0003],
+        )
+      ).rows[0]!.count;
+      expect(applied0003).toBe('0');
+
+      // 7. Verify no additional data was lost and no fake IDs were invented
+      const tilesAfter = (
+        await client.query<{
+          x: number;
+          occupancy_type: string;
+          plot_id: string | null;
+          building_id: string | null;
+        }>(`SELECT x, occupancy_type, plot_id, building_id FROM farm_tiles ORDER BY x ASC`)
+      ).rows;
+      expect(tilesAfter).toEqual([
+        { x: 0, occupancy_type: 'PLOT', plot_id: null, building_id: null },
+        { x: 2, occupancy_type: 'BUILDING', plot_id: null, building_id: null },
+        { x: 4, occupancy_type: 'DECORATION', plot_id: null, building_id: null },
+        { x: 6, occupancy_type: 'EMPTY', plot_id: null, building_id: null },
+      ]);
+
+      const plotsCount = (
+        await client.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM farm_plots`)
+      ).rows[0]!.count;
+      const buildingsCount = (
+        await client.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM farm_buildings`)
+      ).rows[0]!.count;
+      expect(plotsCount).toBe('1');
+      expect(buildingsCount).toBe('2');
+    });
+  });
+
+  it('Test C — Historical 0001 on an empty database: 0001 -> 0002 -> 0003 completes safely and idempotently', async () => {
+    await withTemporaryDatabase(async (client, dbUrl) => {
+      // Apply 0000, exact historical 0001 from commit 3fda9ee, and 0002 on an empty database
+      await applySqlFile(client, path.join(DRIZZLE_DIR, '0000_open_rogue.sql'));
+      await applySqlFile(client, path.join(FIXTURES_DIR, 'historical-0001-3fda9ee.sql'));
+      await applySqlFile(client, path.join(DRIZZLE_DIR, '0002_far_frightful_four.sql'));
+      await seedDrizzleMigrationsTable(client, [
+        JOURNAL_WHEN.m0000,
+        JOURNAL_WHEN.m0001,
+        JOURNAL_WHEN.m0002,
+      ]);
+
+      // Run Drizzle migrator: MUST apply 0003 cleanly on empty DB
       await runMigrations(dbUrl);
 
       const appliedCount = (
@@ -270,16 +368,41 @@ describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () =>
       // Re-run migrator idempotently
       await runMigrations(dbUrl);
 
-      const tilesCount = (
-        await client.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM farm_tiles`)
-      ).rows[0]!.count;
-      expect(tilesCount).toBe('3');
+      // Confirm schema constraints remain active for new inserts
+      const playerId = (
+        await client.query<{ id: string }>(
+          `INSERT INTO players (auth_provider, external_id, username) VALUES ('dev', 'empty_hist_u', 'EmptyHistFarmer') RETURNING id`,
+        )
+      ).rows[0]!.id;
+      const regionId = (
+        await client.query<{ id: string }>(
+          `INSERT INTO player_regions (player_id, region_code) VALUES ($1, 'beginner_village') RETURNING id`,
+          [playerId],
+        )
+      ).rows[0]!.id;
+      const plotId = (
+        await client.query<{ id: string }>(
+          `INSERT INTO farm_plots (player_id, player_region_id, state) VALUES ($1, $2, 'GROWING') RETURNING id`,
+          [playerId, regionId],
+        )
+      ).rows[0]!.id;
+
+      await client.query(
+        `INSERT INTO farm_tiles (player_region_id, player_id, x, y, occupancy_type, plot_id)
+         VALUES ($1, $2, 0, 0, 'PLOT', $3)`,
+        [regionId, playerId, plotId],
+      );
+
+      const tileRow = (
+        await client.query<{ plot_id: string | null }>(`SELECT plot_id FROM farm_tiles WHERE x = 0 AND y = 0`)
+      ).rows[0];
+      expect(tileRow?.plot_id).toBe(plotId);
     });
   });
 
-  it('Existing deployed path (legacy occupant_id still present when 0001/0002 recorded): 0003 safely backfills, enforces FKs, and preserves outbox rows', async () => {
+  it('Test D — Legacy occupant_id still available (0000/0001/0002 in journal): 0003 backfills, enforces FKs, and reruns idempotently', async () => {
     await withTemporaryDatabase(async (client, dbUrl) => {
-      // Simulate an existing DB at 0000 schema with 0002 lease_token added and 0000/0001/0002 recorded in journal
+      // Simulate a DB whose migration journal records 0000/0001/0002 but whose schema still retains occupant_id
       await applySqlFile(client, path.join(DRIZZLE_DIR, '0000_open_rogue.sql'));
       await applySqlFile(client, path.join(DRIZZLE_DIR, '0002_far_frightful_four.sql'));
       await seedDrizzleMigrationsTable(client, [
@@ -345,11 +468,11 @@ describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () =>
         )
       ).rows[0]!.id;
 
-      // Drizzle executes 0003_legacy_0001_compatibility
+      // Drizzle executes 0003_legacy_0001_compatibility and idempotent rerun
       await runMigrations(dbUrl);
       await runMigrations(dbUrl);
 
-      // Verify occupant_id dropped and all 4 tiles preserved
+      // Verify occupant_id dropped only after backfill and all 4 tiles preserved
       const occupantCol = await client.query(
         `SELECT 1 FROM information_schema.columns WHERE table_name = 'farm_tiles' AND column_name = 'occupant_id'`,
       );
@@ -382,7 +505,7 @@ describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () =>
         status: 'PENDING',
       });
 
-      // Verify composite cross-region FK is now enforced on farm_tiles
+      // Verify composite cross-region FK is enforced on farm_tiles
       await expect(
         client.query(
           `INSERT INTO farm_tiles (player_region_id, player_id, x, y, occupancy_type, plot_id)
@@ -393,7 +516,7 @@ describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () =>
     });
   });
 
-  it('Aborts migration 0003 safely with rollback when legacy occupant_id references invalid entities', async () => {
+  it('Aborts migration 0003 atomically when legacy occupant_id references invalid entities', async () => {
     await withTemporaryDatabase(async (client, dbUrl) => {
       await applySqlFile(client, path.join(DRIZZLE_DIR, '0000_open_rogue.sql'));
       await applySqlFile(client, path.join(DRIZZLE_DIR, '0002_far_frightful_four.sql'));
@@ -425,11 +548,19 @@ describe('Migration History Compatibility (0000 -> 0001 -> 0002 -> 0003)', () =>
         /Migration 0003 aborted: 1 PLOT farm_tiles row\(s\) reference missing or cross-owner\/cross-region farm_plots/,
       );
 
-      // Verify safe rollback: occupant_id still intact
+      // Verify atomic rollback: occupant_id still intact and 0003 not recorded
       const intact = await client.query<{ occupant_id: string | null }>(
         `SELECT occupant_id FROM farm_tiles WHERE x = 1 AND y = 1`,
       );
       expect(intact.rows[0]?.occupant_id).not.toBeNull();
+
+      const applied0003 = (
+        await client.query<{ count: string }>(
+          `SELECT COUNT(*)::text AS count FROM "drizzle"."__drizzle_migrations" WHERE created_at = $1`,
+          [JOURNAL_WHEN.m0003],
+        )
+      ).rows[0]!.count;
+      expect(applied0003).toBe('0');
     });
   });
 });

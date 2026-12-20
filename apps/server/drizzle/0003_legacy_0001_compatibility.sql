@@ -1,3 +1,8 @@
+-- Migration 0003: Legacy 0001 compatibility and unrecoverable historical-data guard.
+-- If legacy column farm_tiles.occupant_id still exists, validates and backfills plot_id/building_id before dropping occupant_id.
+-- If occupant_id was already dropped by historical 0001 without backfilling occupied rows, aborts atomically because
+-- discarded UUIDs cannot be reconstructed automatically; operators must restore from a pre-migration backup or apply
+-- an explicitly reviewed manual data-recovery mapping before re-running migrations.
 CREATE TABLE IF NOT EXISTS "processed_outbox_events" (
 	"outbox_id" uuid PRIMARY KEY NOT NULL,
 	"idempotency_key" text NOT NULL,
@@ -21,6 +26,7 @@ DECLARE
 	has_occupant_id boolean;
 	bad_type_count integer;
 	bad_null_count integer;
+	unrecoverable_count integer;
 	invalid_plot_count integer;
 	duplicate_plot_count integer;
 	invalid_building_count integer;
@@ -108,6 +114,75 @@ BEGIN
 		';
 		EXECUTE 'ALTER TABLE "farm_tiles" DROP CONSTRAINT IF EXISTS "farm_tiles_occupancy_consistency_chk"';
 		EXECUTE 'ALTER TABLE "farm_tiles" DROP COLUMN "occupant_id"';
+	ELSE
+		-- Legacy column occupant_id no longer exists. Explicitly detect occupied tiles whose
+		-- plot_id/building_id references were discarded by historical migration 0001.
+		SELECT COUNT(*)
+		INTO unrecoverable_count
+		FROM "farm_tiles"
+		WHERE ("occupancy_type" = 'PLOT' AND "plot_id" IS NULL)
+		   OR ("occupancy_type" IN ('BUILDING', 'DECORATION') AND "building_id" IS NULL);
+
+		IF unrecoverable_count > 0 THEN
+			RAISE EXCEPTION 'Migration 0003 aborted: % occupied farm_tiles row(s) are missing plot_id/building_id while legacy column occupant_id no longer exists. Historical migration 0001 may have discarded occupant references and cannot be automatically reconstructed. Restore from a pre-migration backup or perform a reviewed manual data-recovery mapping before re-running migrations.', unrecoverable_count;
+		END IF;
+
+		SELECT COUNT(*)
+		INTO bad_type_count
+		FROM "farm_tiles"
+		WHERE "occupancy_type" NOT IN ('EMPTY', 'PLOT', 'BUILDING', 'DECORATION');
+		IF bad_type_count > 0 THEN
+			RAISE EXCEPTION 'Migration 0003 aborted: % farm_tiles row(s) have unsupported occupancy_type values', bad_type_count;
+		END IF;
+
+		SELECT COUNT(*)
+		INTO bad_null_count
+		FROM "farm_tiles"
+		WHERE ("occupancy_type" = 'EMPTY' AND ("plot_id" IS NOT NULL OR "building_id" IS NOT NULL))
+		   OR ("occupancy_type" = 'PLOT' AND "building_id" IS NOT NULL)
+		   OR ("occupancy_type" IN ('BUILDING', 'DECORATION') AND "plot_id" IS NOT NULL);
+		IF bad_null_count > 0 THEN
+			RAISE EXCEPTION 'Migration 0003 aborted: % farm_tiles row(s) have inconsistent occupancy_type vs plot_id/building_id columns', bad_null_count;
+		END IF;
+
+		SELECT COUNT(*)
+		INTO invalid_plot_count
+		FROM "farm_tiles" ft
+		LEFT JOIN "farm_plots" fp
+		  ON fp."id" = ft."plot_id"
+		 AND fp."player_id" = ft."player_id"
+		 AND fp."player_region_id" = ft."player_region_id"
+		WHERE ft."occupancy_type" = 'PLOT'
+		  AND fp."id" IS NULL;
+		IF invalid_plot_count > 0 THEN
+			RAISE EXCEPTION 'Migration 0003 aborted: % PLOT farm_tiles row(s) reference missing or cross-owner/cross-region farm_plots', invalid_plot_count;
+		END IF;
+
+		SELECT COUNT(*)
+		INTO duplicate_plot_count
+		FROM (
+			SELECT "plot_id"
+			FROM "farm_tiles"
+			WHERE "occupancy_type" = 'PLOT'
+			GROUP BY "plot_id"
+			HAVING COUNT(*) > 1
+		) dup;
+		IF duplicate_plot_count > 0 THEN
+			RAISE EXCEPTION 'Migration 0003 aborted: % farm_plots entity/entities are referenced by multiple farm_tiles', duplicate_plot_count;
+		END IF;
+
+		SELECT COUNT(*)
+		INTO invalid_building_count
+		FROM "farm_tiles" ft
+		LEFT JOIN "farm_buildings" fb
+		  ON fb."id" = ft."building_id"
+		 AND fb."player_id" = ft."player_id"
+		 AND fb."player_region_id" = ft."player_region_id"
+		WHERE ft."occupancy_type" IN ('BUILDING', 'DECORATION')
+		  AND fb."id" IS NULL;
+		IF invalid_building_count > 0 THEN
+			RAISE EXCEPTION 'Migration 0003 aborted: % BUILDING/DECORATION farm_tiles row(s) reference missing or cross-owner/cross-region farm_buildings', invalid_building_count;
+		END IF;
 	END IF;
 END $$;--> statement-breakpoint
 UPDATE "transactional_outbox"
