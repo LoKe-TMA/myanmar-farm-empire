@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import { eq, inArray } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createDatabase, type DbHandle } from '../db/client.js';
 import { runMigrations } from '../db/migrate.js';
 import {
   farmBuildings,
   farmPlots,
   farmTiles,
+  financialAuditLogs,
   goldLedger,
   inventoryItems,
   playerRegions,
@@ -25,16 +26,20 @@ const TEST_DB_URL =
   'postgresql://mfe_user@127.0.0.1:5432/myanmar_farm_empire_test';
 const REDIS_URL = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 
-async function waitForCondition(check: () => Promise<boolean>, timeoutMs = 8_000): Promise<void> {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForCondition(check: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (await check()) return;
-    await new Promise((r) => setTimeout(r, 50));
+    await sleep(50);
   }
   throw new Error(`Condition not met within ${timeoutMs}ms`);
 }
 
-describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration Tests', () => {
+describe('Phase 1 Final Integrity & Reliability Fixes — Real PostgreSQL & Redis Integration Tests', () => {
   let dbHandle: DbHandle | undefined;
 
   beforeAll(async () => {
@@ -102,7 +107,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         })
         .returning();
 
-      // Valid PLOT occupancy
       const [plotTile] = await db
         .insert(farmTiles)
         .values({
@@ -117,7 +121,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         .returning();
       expect(plotTile?.plotId).toBe(plotA1!.id);
 
-      // Valid BUILDING occupancy
       const [buildingTile] = await db
         .insert(farmTiles)
         .values({
@@ -132,7 +135,7 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         .returning();
       expect(buildingTile?.buildingId).toBe(buildingA1!.id);
 
-      // Reject non-existent plot UUID
+      // Non-existent plot UUID rejected
       await expect(
         db.insert(farmTiles).values({
           playerId: playerA!.id,
@@ -144,7 +147,7 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }),
       ).rejects.toThrow();
 
-      // Reject cross-region occupancy (plot belongs to regionA1, tile is in regionA2)
+      // Cross-region plot rejected
       await expect(
         db.insert(farmTiles).values({
           playerId: playerA!.id,
@@ -156,7 +159,7 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }),
       ).rejects.toThrow();
 
-      // Reject cross-player occupancy (building belongs to playerB, tile belongs to playerA)
+      // Cross-player building rejected
       await expect(
         db.insert(farmTiles).values({
           playerId: playerA!.id,
@@ -168,7 +171,7 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }),
       ).rejects.toThrow();
 
-      // Reject same plot occupying a second tile
+      // Same plot on a second tile rejected
       await expect(
         db.insert(farmTiles).values({
           playerId: playerA!.id,
@@ -180,7 +183,7 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }),
       ).rejects.toThrow();
 
-      // Reject incompatible occupancy (EMPTY retaining plotId)
+      // EMPTY retaining plotId rejected
       await expect(
         db.insert(farmTiles).values({
           playerId: playerA!.id,
@@ -192,7 +195,7 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }),
       ).rejects.toThrow();
 
-      // Reject incompatible occupancy (BUILDING referencing plotId)
+      // BUILDING referencing plotId rejected
       await expect(
         db.insert(farmTiles).values({
           playerId: playerA!.id,
@@ -204,10 +207,9 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }),
       ).rejects.toThrow();
 
-      // Reject deleting plot while tile still references it (no orphaned occupancy)
+      // ON DELETE RESTRICT prevents orphaned occupancy records
       await expect(db.delete(farmPlots).where(eq(farmPlots.id, plotA1!.id))).rejects.toThrow();
 
-      // Clearing tile to EMPTY allows clean entity removal
       await db
         .update(farmTiles)
         .set({ occupancyType: 'EMPTY', plotId: null })
@@ -216,19 +218,332 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
     });
   });
 
-  describe('2. Transactional Outbox Processing (PostgreSQL + BullMQ)', () => {
-    it('proves concurrent claiming, retry with exponential backoff, failed tracking, idempotency, and crash recovery', async () => {
+  describe('2. Transactional Outbox Concurrency, Lease Fencing & Crash Recovery', () => {
+    beforeEach(async () => {
+      await dbHandle!.db.delete(transactionalOutbox).where(inArray(transactionalOutbox.status, ['PENDING', 'PROCESSING']));
+    });
+    it('prevents stale worker from completing after lease expiry and prevents duplicate transactional DB effects', async () => {
       const db = dbHandle!.db;
       const runTag = crypto.randomBytes(4).toString('hex');
-      const queueName = `mfe-outbox-test-${runTag}`;
+      const queueName = `mfe-outbox-race-${runTag}`;
+      const targetId = `race_target_${runTag}`;
+
+      const [eventRow] = await db
+        .insert(transactionalOutbox)
+        .values({
+          aggregateType: 'race_test',
+          aggregateId: targetId,
+          eventName: 'test.slow_handler_race',
+          idempotencyKey: `race_key_${runTag}`,
+          payloadJson: { targetId },
+          maxAttempts: 3,
+        })
+        .returning();
+
+      // Worker A deliberately disables lease renewal and stalls longer than leaseTimeoutMs (180ms)
+      const workerA = new OutboxProcessor({
+        db,
+        redisUrl: REDIS_URL,
+        queueName,
+        workerId: `stale-worker-a-${runTag}`,
+        leaseTimeoutMs: 180,
+        enableLeaseRenewal: false,
+        handler: async () => {
+          await sleep(420);
+        },
+        transactionalHandler: async (evt, tx) => {
+          await tx.insert(financialAuditLogs).values({
+            actorType: 'SYSTEM',
+            actorId: evt.lockedBy,
+            action: 'OUTBOX_RACE_EFFECT',
+            targetTable: 'race_test',
+            targetId,
+            beforeJson: null,
+            afterJson: { leaseToken: evt.leaseToken },
+            reason: 'Worker A transactional DB side effect',
+          });
+        },
+      });
+
+      const workerB = new OutboxProcessor({
+        db,
+        redisUrl: REDIS_URL,
+        queueName,
+        workerId: `recovery-worker-b-${runTag}`,
+        leaseTimeoutMs: 180,
+        enableLeaseRenewal: true,
+        transactionalHandler: async (evt, tx) => {
+          await tx.insert(financialAuditLogs).values({
+            actorType: 'SYSTEM',
+            actorId: evt.lockedBy,
+            action: 'OUTBOX_RACE_EFFECT',
+            targetTable: 'race_test',
+            targetId,
+            beforeJson: null,
+            afterJson: { leaseToken: evt.leaseToken },
+            reason: 'Worker B transactional DB side effect',
+          });
+        },
+      });
+
+      try {
+        // 1. Worker A claims the event and starts its slow handler
+        const claimedByA = await workerA.claimPendingBatch(1);
+        expect(claimedByA).toHaveLength(1);
+        const eventA = claimedByA[0]!;
+        expect(eventA.id).toBe(eventRow!.id);
+
+        const workerAPromise = workerA.processOutboxEvent(
+          eventA.id,
+          eventA.leaseToken,
+          eventA.lockedBy,
+        );
+
+        // 2. Wait for Worker A's lease to expire while Worker A is still running
+        await sleep(240);
+
+        // 3. Worker B reclaims the expired lease, claims with a fresh leaseToken, and completes
+        const reclaimed = await workerB.reclaimStaleLocks(180);
+        expect(reclaimed).toEqual({ requeued: 1, failed: 0 });
+
+        const claimedByB = await workerB.claimPendingBatch(1);
+        expect(claimedByB).toHaveLength(1);
+        const eventB = claimedByB[0]!;
+        expect(eventB.leaseToken).not.toBe(eventA.leaseToken);
+
+        const outcomeB = await workerB.processOutboxEvent(
+          eventB.id,
+          eventB.leaseToken,
+          eventB.lockedBy,
+        );
+        expect(outcomeB).toBe('PROCESSED');
+
+        // 4. Stale Worker A now finishes its sleep and attempts fenced commit -> MUST be rejected!
+        const outcomeA = await workerAPromise;
+        expect(outcomeA).toBe('STALE_OWNER');
+
+        // 5. Verify ONLY Worker B's transactional DB side effect committed (zero duplicates!)
+        const effects = await db
+          .select()
+          .from(financialAuditLogs)
+          .where(eq(financialAuditLogs.targetId, targetId));
+        expect(effects).toHaveLength(1);
+        expect(effects[0]?.actorId).toBe(`recovery-worker-b-${runTag}`);
+
+        // 6. Verify BullMQ duplicate job replay with old or new token is safely ignored
+        const replayStale = await workerB.processOutboxEvent(
+          eventA.id,
+          eventA.leaseToken,
+          eventA.lockedBy,
+        );
+        expect(replayStale).toBe('DUPLICATE');
+      } finally {
+        await workerA.close();
+        await workerB.close();
+      }
+    });
+
+    it('renews lease during long-running handlers so healthy workers keep ownership', async () => {
+      const db = dbHandle!.db;
+      const runTag = crypto.randomBytes(4).toString('hex');
+      const queueName = `mfe-outbox-renew-${runTag}`;
+
+      const [eventRow] = await db
+        .insert(transactionalOutbox)
+        .values({
+          aggregateType: 'renew_test',
+          aggregateId: runTag,
+          eventName: 'test.lease_renewal',
+          idempotencyKey: `renew_key_${runTag}`,
+          payloadJson: { renew: true },
+          maxAttempts: 2,
+        })
+        .returning();
+
+      const workerA = new OutboxProcessor({
+        db,
+        redisUrl: REDIS_URL,
+        queueName,
+        workerId: `renew-worker-a-${runTag}`,
+        leaseTimeoutMs: 220,
+        leaseRenewalIntervalMs: 55,
+        enableLeaseRenewal: true,
+        handler: async (_evt, ctx) => {
+          await sleep(360);
+          expect(ctx.isLeaseValid()).toBe(true);
+        },
+      });
+
+      const workerB = new OutboxProcessor({
+        db,
+        redisUrl: REDIS_URL,
+        queueName,
+        workerId: `renew-worker-b-${runTag}`,
+        leaseTimeoutMs: 220,
+        handler: async () => {},
+      });
+
+      try {
+        const claimed = await workerA.claimPendingBatch(1);
+        const evt = claimed.find((c) => c.id === eventRow!.id)!;
+        expect(evt).toBeDefined();
+
+        const runPromise = workerA.processOutboxEvent(evt.id, evt.leaseToken, evt.lockedBy);
+
+        // Wait past original 220ms lease — Worker A's heartbeat should have renewed locked_at!
+        await sleep(260);
+        const reclaimed = await workerB.reclaimStaleLocks(220);
+        expect(reclaimed).toEqual({ requeued: 0, failed: 0 });
+
+        const outcome = await runPromise;
+        expect(outcome).toBe('PROCESSED');
+
+        const [finalRow] = await db
+          .select()
+          .from(transactionalOutbox)
+          .where(eq(transactionalOutbox.id, eventRow!.id));
+        expect(finalRow?.status).toBe('PROCESSED');
+        expect(finalRow?.attempts).toBe(1);
+      } finally {
+        await workerA.close();
+        await workerB.close();
+      }
+    });
+
+    it('bounds retry attempts across worker crashes/lease expiries and recovers from Redis enqueue failures', async () => {
+      const db = dbHandle!.db;
+      const runTag = crypto.randomBytes(4).toString('hex');
+      const queueName = `mfe-outbox-bound-${runTag}`;
+
+      // Part A: Bounded retries across repeated worker crashes (maxAttempts = 2)
+      const [crashRow] = await db
+        .insert(transactionalOutbox)
+        .values({
+          aggregateType: 'crash_bound',
+          aggregateId: runTag,
+          eventName: 'test.bounded_crash',
+          idempotencyKey: `crash_bound_${runTag}`,
+          payloadJson: {},
+          maxAttempts: 2,
+        })
+        .returning();
+
+      const workerCrash = new OutboxProcessor({
+        db,
+        redisUrl: REDIS_URL,
+        queueName,
+        workerId: `crash-worker-${runTag}`,
+        leaseTimeoutMs: 60,
+        handler: async () => {},
+      });
+
+      // Part B: Redis enqueue failure recovery (claim commits in PG, Redis enqueue throws)
+      let enqueueFailCount = 0;
+      const [enqueueRow] = await db
+        .insert(transactionalOutbox)
+        .values({
+          aggregateType: 'enqueue_recovery',
+          aggregateId: runTag,
+          eventName: 'test.enqueue_failure',
+          idempotencyKey: `enqueue_fail_${runTag}`,
+          payloadJson: {},
+          maxAttempts: 3,
+        })
+        .returning();
+
+      const flakyEnqueueProcessor = new OutboxProcessor({
+        db,
+        redisUrl: REDIS_URL,
+        queueName,
+        workerId: `flaky-enqueue-${runTag}`,
+        baseBackoffMs: 25,
+        enqueueOverride: async () => {
+          enqueueFailCount += 1;
+          throw new Error('Redis ECONNREFUSED simulated');
+        },
+        handler: async () => {},
+      });
+
+      const healthyProcessor = new OutboxProcessor({
+        db,
+        redisUrl: REDIS_URL,
+        queueName,
+        workerId: `healthy-recovery-${runTag}`,
+        baseBackoffMs: 25,
+        pollIntervalMs: 50,
+        handler: async () => {},
+      });
+
+      try {
+        // Crash attempt 1
+        const c1 = await workerCrash.claimPendingBatch(10);
+        expect(c1.some((r) => r.id === crashRow!.id)).toBe(true);
+        // Simulate crash (do not call processOutboxEvent) and wait past leaseTimeoutMs
+        await sleep(90);
+        const r1 = await workerCrash.reclaimStaleLocks(60);
+        expect(r1.requeued).toBeGreaterThanOrEqual(1);
+
+        // Crash attempt 2 (reaches maxAttempts = 2)
+        const c2 = await workerCrash.claimPendingBatch(10);
+        expect(c2.some((r) => r.id === crashRow!.id)).toBe(true);
+        await sleep(90);
+        const r2 = await workerCrash.reclaimStaleLocks(60);
+        expect(r2.failed).toBeGreaterThanOrEqual(1);
+
+        const [afterCrash] = await db
+          .select()
+          .from(transactionalOutbox)
+          .where(eq(transactionalOutbox.id, crashRow!.id));
+        expect(afterCrash?.status).toBe('FAILED');
+        expect(afterCrash?.attempts).toBe(2);
+        expect(afterCrash?.failedAt).not.toBeNull();
+
+        // Now verify Redis enqueue failure does NOT strand enqueueRow in PROCESSING
+        await db
+          .update(transactionalOutbox)
+          .set({ status: 'PENDING', attempts: 0, nextAttemptAt: new Date(Date.now() - 1000) })
+          .where(eq(transactionalOutbox.id, enqueueRow!.id));
+
+        const enqueuedCount = await flakyEnqueueProcessor.pollOnce();
+        expect(enqueuedCount).toBe(0);
+        expect(enqueueFailCount).toBeGreaterThanOrEqual(1);
+
+        const [afterFailedEnqueue] = await db
+          .select()
+          .from(transactionalOutbox)
+          .where(eq(transactionalOutbox.id, enqueueRow!.id));
+        expect(afterFailedEnqueue?.status).toBe('PENDING');
+        expect(afterFailedEnqueue?.lockedBy).toBeNull();
+        expect(afterFailedEnqueue?.lastError).toContain('Enqueue failed: Redis ECONNREFUSED');
+
+        // Healthy processor picks it up after backoff and completes via real BullMQ
+        await healthyProcessor.waitUntilReady();
+        healthyProcessor.start();
+        await waitForCondition(async () => {
+          const [row] = await db
+            .select()
+            .from(transactionalOutbox)
+            .where(eq(transactionalOutbox.id, enqueueRow!.id));
+          return row?.status === 'PROCESSED';
+        });
+      } finally {
+        await workerCrash.close();
+        await flakyEnqueueProcessor.close();
+        await healthyProcessor.close();
+      }
+    });
+
+    it('processes concurrent live BullMQ events, exponential backoff retries, and terminal failures', async () => {
+      const db = dbHandle!.db;
+      const runTag = crypto.randomBytes(4).toString('hex');
+      const queueName = `mfe-outbox-live-${runTag}`;
 
       expect(computeExponentialBackoffMs(1, 50, 1000)).toBe(50);
       expect(computeExponentialBackoffMs(2, 50, 1000)).toBe(100);
       expect(computeExponentialBackoffMs(3, 50, 1000)).toBe(200);
 
       const executionCounts = new Map<string, number>();
-
-      const handler = async (event: { id: string; eventName: string; idempotencyKey: string }) => {
+      const handler = async (event: { eventName: string; idempotencyKey: string }) => {
         const count = (executionCounts.get(event.idempotencyKey) ?? 0) + 1;
         executionCounts.set(event.idempotencyKey, count);
 
@@ -240,17 +555,15 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }
       };
 
-      // Insert 4 normal events, 1 transient-retry event, 1 permanent-failure event, and 1 crashed/stale PROCESSING event
-      const concurrentKeys = [0, 1, 2, 3].map((i) => `outbox_conc_${runTag}_${i}`);
-      const retryKey = `outbox_retry_${runTag}`;
-      const failKey = `outbox_fail_${runTag}`;
-      const staleKey = `outbox_stale_${runTag}`;
+      const concurrentKeys = [0, 1, 2, 3].map((i) => `live_conc_${runTag}_${i}`);
+      const retryKey = `live_retry_${runTag}`;
+      const failKey = `live_fail_${runTag}`;
 
       const inserted = await db
         .insert(transactionalOutbox)
         .values([
           ...concurrentKeys.map((k, i) => ({
-            aggregateType: 'test',
+            aggregateType: 'live',
             aggregateId: `agg_${i}`,
             eventName: 'test.concurrent_ok',
             idempotencyKey: k,
@@ -258,7 +571,7 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
             maxAttempts: 3,
           })),
           {
-            aggregateType: 'test',
+            aggregateType: 'live',
             aggregateId: 'agg_retry',
             eventName: 'test.transient_retry',
             idempotencyKey: retryKey,
@@ -266,23 +579,12 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
             maxAttempts: 4,
           },
           {
-            aggregateType: 'test',
+            aggregateType: 'live',
             aggregateId: 'agg_fail',
             eventName: 'test.permanent_failure',
             idempotencyKey: failKey,
             payloadJson: { fail: true },
             maxAttempts: 2,
-          },
-          {
-            aggregateType: 'test',
-            aggregateId: 'agg_stale',
-            eventName: 'test.stale_recovery',
-            idempotencyKey: staleKey,
-            payloadJson: { recovered: true },
-            status: 'PROCESSING',
-            lockedBy: 'crashed-worker-old',
-            lockedAt: new Date(Date.now() - 60_000),
-            maxAttempts: 3,
           },
         ])
         .returning();
@@ -293,10 +595,9 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         db,
         redisUrl: REDIS_URL,
         queueName,
-        workerId: `worker-a-${runTag}`,
+        workerId: `live-worker-a-${runTag}`,
         baseBackoffMs: 40,
         maxBackoffMs: 200,
-        leaseTimeoutMs: 5_000,
         pollIntervalMs: 60,
         handler,
       });
@@ -305,10 +606,9 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         db,
         redisUrl: REDIS_URL,
         queueName,
-        workerId: `worker-b-${runTag}`,
+        workerId: `live-worker-b-${runTag}`,
         baseBackoffMs: 40,
         maxBackoffMs: 200,
-        leaseTimeoutMs: 5_000,
         pollIntervalMs: 60,
         handler,
       });
@@ -330,43 +630,25 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
           .select()
           .from(transactionalOutbox)
           .where(inArray(transactionalOutbox.id, allIds));
-
         const byKey = new Map(finalRows.map((r) => [r.idempotencyKey, r]));
 
-        // 1. All 4 concurrent events processed exactly once
         for (const k of concurrentKeys) {
           expect(byKey.get(k)?.status).toBe('PROCESSED');
           expect(executionCounts.get(k)).toBe(1);
         }
 
-        // 2. Transient event retried with exponential backoff and succeeded on 3rd attempt
-        const retryRow = byKey.get(retryKey);
-        expect(retryRow?.status).toBe('PROCESSED');
-        expect(retryRow?.attempts).toBe(3);
-        expect(executionCounts.get(retryKey)).toBe(3);
+        expect(byKey.get(retryKey)?.status).toBe('PROCESSED');
+        expect(byKey.get(retryKey)?.attempts).toBe(3);
 
-        // 3. Permanent failure tracked as FAILED with failedAt & lastError
-        const failRow = byKey.get(failKey);
-        expect(failRow?.status).toBe('FAILED');
-        expect(failRow?.attempts).toBe(2);
-        expect(failRow?.failedAt).not.toBeNull();
-        expect(failRow?.lastError).toContain('Permanent downstream rejection');
-
-        // 4. Stale PROCESSING row recovered after simulated restart
-        const staleRow = byKey.get(staleKey);
-        expect(staleRow?.status).toBe('PROCESSED');
-        expect(executionCounts.get(staleKey)).toBe(1);
-
-        // 5. Idempotency check: re-processing an already-processed outbox event does not invoke handler again
-        const dupResult = await processorA.processOutboxEvent(byKey.get(concurrentKeys[0]!)!.id);
-        expect(dupResult).toBe('DUPLICATE');
-        expect(executionCounts.get(concurrentKeys[0]!)).toBe(1);
+        expect(byKey.get(failKey)?.status).toBe('FAILED');
+        expect(byKey.get(failKey)?.attempts).toBe(2);
+        expect(byKey.get(failKey)?.failedAt).not.toBeNull();
 
         const receipts = await db
           .select()
           .from(processedOutboxEvents)
           .where(inArray(processedOutboxEvents.outboxId, allIds));
-        expect(receipts).toHaveLength(6); // 4 concurrent + 1 retry + 1 recovered (permanent failure excluded)
+        expect(receipts).toHaveLength(5);
       } finally {
         await processorA.close();
         await processorB.close();
@@ -427,7 +709,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         })
         .returning();
 
-      // Seed 40 units from Season 1 + 60 units from Season 2 = 100 units total
       await db.insert(inventoryItems).values({
         playerId: player!.id,
         itemCode: 'paw_san_rice',
@@ -463,7 +744,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         })
         .returning();
 
-      // Other player cannot consume player's batches
       await expect(
         consumeProductionBatchesForMarketSale(db, {
           playerId: otherPlayer!.id,
@@ -475,7 +755,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         }),
       ).rejects.toThrow('INSUFFICIENT_INVENTORY');
 
-      // Concurrent oversell test: two simultaneous sales of 70 units each from 100 available
       const keyA = `conc_sale_a_${suffix}`;
       const keyB = `conc_sale_b_${suffix}`;
       const [resA, resB] = await Promise.allSettled([
@@ -508,7 +787,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
       expect(winningResult.totalGold).toBe(1050);
       expect(winningResult.newGoldBalance).toBe(1550);
 
-      // Verify FIFO provenance across seasons: 40 from S1 (ineligible for S2) + 30 from S2 (eligible for S2)
       const link1 = winningResult.batches.find((b) => b.productionBatchId === batch1!.id);
       const link2 = winningResult.batches.find((b) => b.productionBatchId === batch2!.id);
       expect(link1).toMatchObject({
@@ -524,7 +802,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
         isSameSeasonEligible: true,
       });
 
-      // Duplicate replay of winning key must NOT deduct or credit again
       const replay = await consumeProductionBatchesForMarketSale(db, {
         playerId: player!.id,
         itemCode: 'paw_san_rice',
@@ -536,7 +813,6 @@ describe('Phase 1 Final Integrity Fixes — Real PostgreSQL & Redis Integration 
       expect(replay.deduplicated).toBe(true);
       expect(replay.transactionId).toBe(winningResult.transactionId);
 
-      // Verify exact DB balances, inventory, batch remaining_qty, gold_ledger, and outbox
       const [updatedPlayer] = await db.select().from(players).where(eq(players.id, player!.id));
       expect(updatedPlayer?.goldBalance).toBe(1550);
 

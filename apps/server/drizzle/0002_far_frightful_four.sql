@@ -1,0 +1,1 @@
+ALTER TABLE "transactional_outbox" ADD COLUMN "lease_token" uuid;
