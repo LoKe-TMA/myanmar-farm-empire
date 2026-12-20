@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mfe-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mfe_user
+      POSTGRES_PASSWORD: mfe_dev_password
+      POSTGRES_DB: myanmar_farm_empire
+    ports:
+      - '5432:5432'
+    volumes:
+      - mfe_pg_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U mfe_user -d myanmar_farm_empire']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: mfe-redis
+    restart: unless-stopped
+    command: ['redis-server', '--appendonly', 'yes']
+    ports:
+      - '6379:6379'
+    volumes:
+      - mfe_redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  mfe_pg_data:
+  mfe_redis_data:
