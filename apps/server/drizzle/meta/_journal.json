@@ -22,6 +22,13 @@
       "when": 1797774416225,
       "tag": "0002_far_frightful_four",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797775200000,
+      "tag": "0003_legacy_0001_compatibility",
+      "breakpoints": true
     }
   ]
 }
