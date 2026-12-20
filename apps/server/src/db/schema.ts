@@ -63,35 +63,7 @@ export const playerRegions = pgTable(
   ],
 );
 
-// 3. Farm Tiles (Zero-orphan occupancy ledger)
-export const farmTiles = pgTable(
-  'farm_tiles',
-  {
-    id: uuid('id').defaultRandom().primaryKey(),
-    playerRegionId: uuid('player_region_id').notNull(),
-    playerId: uuid('player_id').notNull(),
-    x: integer('x').notNull(),
-    y: integer('y').notNull(),
-    terrainType: text('terrain_type').notNull().default('SOIL'),
-    occupancyType: text('occupancy_type').notNull().default('EMPTY'),
-    occupantId: uuid('occupant_id'),
-    unlocked: boolean('unlocked').notNull().default(true),
-  },
-  (table) => [
-    foreignKey({
-      columns: [table.playerRegionId, table.playerId],
-      foreignColumns: [playerRegions.id, playerRegions.playerId],
-      name: 'farm_tiles_region_player_fk',
-    }).onDelete('cascade'),
-    uniqueIndex('farm_tiles_region_xy_uidx').on(table.playerRegionId, table.x, table.y),
-    check(
-      'farm_tiles_occupancy_consistency_chk',
-      sql`(${table.occupancyType} = 'EMPTY' AND ${table.occupantId} IS NULL) OR (${table.occupancyType} <> 'EMPTY' AND ${table.occupantId} IS NOT NULL)`,
-    ),
-  ],
-);
-
-// 4. Crops Config
+// 3. Crops Config
 export const crops = pgTable(
   'crops',
   {
@@ -113,7 +85,7 @@ export const crops = pgTable(
   ],
 );
 
-// 5. Farm Plots
+// 4. Farm Plots
 export const farmPlots = pgTable(
   'farm_plots',
   {
@@ -136,12 +108,13 @@ export const farmPlots = pgTable(
       foreignColumns: [playerRegions.id, playerRegions.playerId],
       name: 'farm_plots_region_player_fk',
     }).onDelete('cascade'),
+    unique('farm_plots_id_player_region_uq').on(table.id, table.playerId, table.playerRegionId),
     check('farm_plots_fertility_range_chk', sql`${table.soilFertility} BETWEEN 0 AND 100`),
     check('farm_plots_water_range_chk', sql`${table.waterLevel} BETWEEN 0 AND 100`),
   ],
 );
 
-// 6. Farm Buildings & Decorations
+// 5. Farm Buildings & Decorations
 export const farmBuildings = pgTable(
   'farm_buildings',
   {
@@ -164,7 +137,54 @@ export const farmBuildings = pgTable(
       name: 'farm_buildings_region_player_fk',
     }).onDelete('cascade'),
     unique('farm_buildings_id_player_uq').on(table.id, table.playerId),
+    unique('farm_buildings_id_player_region_uq').on(table.id, table.playerId, table.playerRegionId),
     check('farm_buildings_rotation_chk', sql`${table.rotation} IN (0, 90, 180, 270)`),
+  ],
+);
+
+// 6. Farm Tiles (Database-enforced referential & same-player/same-region occupancy ledger)
+export const farmTiles = pgTable(
+  'farm_tiles',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    playerRegionId: uuid('player_region_id').notNull(),
+    playerId: uuid('player_id').notNull(),
+    x: integer('x').notNull(),
+    y: integer('y').notNull(),
+    terrainType: text('terrain_type').notNull().default('SOIL'),
+    occupancyType: text('occupancy_type').notNull().default('EMPTY'),
+    plotId: uuid('plot_id'),
+    buildingId: uuid('building_id'),
+    unlocked: boolean('unlocked').notNull().default(true),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.playerRegionId, table.playerId],
+      foreignColumns: [playerRegions.id, playerRegions.playerId],
+      name: 'farm_tiles_region_player_fk',
+    }).onDelete('cascade'),
+    foreignKey({
+      columns: [table.plotId, table.playerId, table.playerRegionId],
+      foreignColumns: [farmPlots.id, farmPlots.playerId, farmPlots.playerRegionId],
+      name: 'farm_tiles_plot_owner_region_fk',
+    }).onDelete('restrict'),
+    foreignKey({
+      columns: [table.buildingId, table.playerId, table.playerRegionId],
+      foreignColumns: [farmBuildings.id, farmBuildings.playerId, farmBuildings.playerRegionId],
+      name: 'farm_tiles_building_owner_region_fk',
+    }).onDelete('restrict'),
+    uniqueIndex('farm_tiles_region_xy_uidx').on(table.playerRegionId, table.x, table.y),
+    uniqueIndex('farm_tiles_plot_single_tile_uidx')
+      .on(table.plotId)
+      .where(sql`${table.plotId} IS NOT NULL`),
+    check(
+      'farm_tiles_occupancy_referential_chk',
+      sql`(
+        (${table.occupancyType} = 'EMPTY' AND ${table.plotId} IS NULL AND ${table.buildingId} IS NULL)
+        OR (${table.occupancyType} = 'PLOT' AND ${table.plotId} IS NOT NULL AND ${table.buildingId} IS NULL)
+        OR (${table.occupancyType} IN ('BUILDING', 'DECORATION') AND ${table.buildingId} IS NOT NULL AND ${table.plotId} IS NULL)
+      )`,
+    ),
   ],
 );
 
@@ -627,7 +647,7 @@ export const riskSignals = pgTable(
   (table) => [index('risk_signals_status_severity_idx').on(table.status, table.severity, table.createdAt)],
 );
 
-// 19. Transactional Outbox
+// 19. Transactional Outbox & Idempotent Event Receipt Ledger
 export const transactionalOutbox = pgTable(
   'transactional_outbox',
   {
@@ -635,15 +655,43 @@ export const transactionalOutbox = pgTable(
     aggregateType: text('aggregate_type').notNull(),
     aggregateId: text('aggregate_id').notNull(),
     eventName: text('event_name').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
     payloadJson: jsonb('payload_json').$type<Record<string, unknown>>().notNull(),
+    status: text('status').notNull().default('PENDING'),
     attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(5),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }).defaultNow().notNull(),
+    lockedBy: text('locked_by'),
+    lockedAt: timestamp('locked_at', { withTimezone: true }),
     lastError: text('last_error'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     processedAt: timestamp('processed_at', { withTimezone: true }),
+    failedAt: timestamp('failed_at', { withTimezone: true }),
   },
   (table) => [
-    index('transactional_outbox_unprocessed_idx')
-      .on(table.createdAt)
-      .where(sql`${table.processedAt} IS NULL`),
+    uniqueIndex('transactional_outbox_idempotency_uidx').on(table.idempotencyKey),
+    index('transactional_outbox_pending_poll_idx')
+      .on(table.nextAttemptAt, table.createdAt)
+      .where(sql`${table.status} = 'PENDING'`),
+    index('transactional_outbox_processing_lease_idx')
+      .on(table.lockedAt)
+      .where(sql`${table.status} = 'PROCESSING'`),
+    check(
+      'transactional_outbox_status_chk',
+      sql`${table.status} IN ('PENDING', 'PROCESSING', 'PROCESSED', 'FAILED')`,
+    ),
+    check('transactional_outbox_attempts_chk', sql`${table.attempts} >= 0 AND ${table.maxAttempts} > 0`),
   ],
+);
+
+export const processedOutboxEvents = pgTable(
+  'processed_outbox_events',
+  {
+    outboxId: uuid('outbox_id')
+      .primaryKey()
+      .references(() => transactionalOutbox.id, { onDelete: 'cascade' }),
+    idempotencyKey: text('idempotency_key').notNull().unique(),
+    consumerName: text('consumer_name').notNull(),
+    processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
+  },
 );

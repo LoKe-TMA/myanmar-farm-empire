@@ -8,6 +8,13 @@
       "when": 1797772248668,
       "tag": "0000_open_rogue",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797773012380,
+      "tag": "0001_boring_jack_power",
+      "breakpoints": true
     }
   ]
 }
