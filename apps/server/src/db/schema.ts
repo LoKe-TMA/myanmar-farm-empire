@@ -696,3 +696,33 @@ export const processedOutboxEvents = pgTable(
     processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
   },
 );
+
+// 20. Phase 2 Farm Layout Operation Idempotency Ledger
+export const farmLayoutOperations = pgTable(
+  'farm_layout_operations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    playerId: uuid('player_id').notNull(),
+    playerRegionId: uuid('player_region_id').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
+    operationType: text('operation_type').notNull(),
+    targetBuildingId: uuid('target_building_id'),
+    responseJson: jsonb('response_json').$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.playerRegionId, table.playerId],
+      foreignColumns: [playerRegions.id, playerRegions.playerId],
+      name: 'farm_layout_operations_region_player_fk',
+    }).onDelete('cascade'),
+    uniqueIndex('farm_layout_operations_player_idempotency_uidx').on(
+      table.playerId,
+      table.idempotencyKey,
+    ),
+    check(
+      'farm_layout_operations_type_chk',
+      sql`${table.operationType} IN ('PLACE', 'MOVE', 'ROTATE', 'REMOVE')`,
+    ),
+  ],
+);

@@ -29,6 +29,13 @@
       "when": 1797775200000,
       "tag": "0003_legacy_0001_compatibility",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797776000000,
+      "tag": "0004_phase2_farm_operations",
+      "breakpoints": true
     }
   ]
 }

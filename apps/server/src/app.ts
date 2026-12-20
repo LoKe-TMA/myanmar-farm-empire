@@ -5,6 +5,7 @@ import { DevAuthAdapter, type AuthAdapter } from './auth/auth-adapter.js';
 import type { ServerEnv } from './config/env.js';
 import { createDatabase, type DbHandle } from './db/client.js';
 import { createRedisHandle, type RedisHandle } from './queue/redis.js';
+import { registerFarmRoutes } from './routes/farm-routes.js';
 
 export interface ServerContext {
   app: FastifyInstance;
@@ -28,7 +29,7 @@ export async function buildServer(env: ServerEnv): Promise<ServerContext> {
   const redisHandle = createRedisHandle(env.REDIS_URL);
 
   if (env.AUTH_PROVIDER === 'telegram') {
-    throw new Error('TelegramAuthAdapter is scheduled for Phase 9 and not enabled in Phase 1.');
+    throw new Error('TelegramAuthAdapter is scheduled for Phase 9 and not enabled in Phase 2.');
   }
 
   const authAdapter: AuthAdapter = new DevAuthAdapter(dbHandle.db, env.NODE_ENV);
@@ -80,6 +81,8 @@ export async function buildServer(env: ServerEnv): Promise<ServerContext> {
     }
     return reply.code(200).send(session);
   });
+
+  registerFarmRoutes(app, dbHandle.db, authAdapter);
 
   return {
     app,
